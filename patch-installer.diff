@@ -1,0 +1,140 @@
+diff -ruN -x preset-hp14s.sh src/install-scripts/01-hypr-pkgs.sh /home/hedy/Ubuntu-Hyprland-24.04/install-scripts/01-hypr-pkgs.sh
+--- src/install-scripts/01-hypr-pkgs.sh	2026-11-14 11:44:07.000000000 +0700
++++ /home/hedy/Ubuntu-Hyprland-24.04/install-scripts/01-hypr-pkgs.sh	2026-12-05 15:24:13.477591825 +0700
+@@ -7,7 +7,8 @@
+ 
+ # add packages wanted here
+ Extra=(
+-
++    inotify-tools # [patch-hp14s] LuaConfigWatch.sh uses inotifywait; without it the dots poll config files
++    vainfo        # [patch-hp14s] to verify AMD VA-API hardware video decoding
+ )
+ 
+ # packages neeeded
+diff -ruN -x preset-hp14s.sh src/install-scripts/03-Final-Check.sh /home/hedy/Ubuntu-Hyprland-24.04/install-scripts/03-Final-Check.sh
+--- src/install-scripts/03-Final-Check.sh	2026-11-14 11:44:07.000000000 +0700
++++ /home/hedy/Ubuntu-Hyprland-24.04/install-scripts/03-Final-Check.sh	2026-12-05 15:24:13.341593387 +0700
+@@ -68,6 +68,15 @@
+     if [ -x "/usr/local/bin/waybar" ]; then
+         return 0
+     fi
++    # [patch-hp14s] waybar.sh installs Waybar >= 0.16.0 from the Hyprland PPA
++    # (stable release with Lua IPC support); accept it instead of reporting a
++    # missing source build.
++    local apt_ver
++    apt_ver="$(dpkg-query -W -f='${Version}' waybar 2>/dev/null || true)"
++    if [ -n "$apt_ver" ] && dpkg --compare-versions "$apt_ver" ge 0.16.0 \
++        && command -v waybar >/dev/null 2>&1 && waybar --version >/dev/null 2>&1; then
++        return 0
++    fi
+     if command -v waybar >/dev/null 2>&1; then
+         local ver_line
+         ver_line="$(waybar --version 2>&1 | grep -i 'waybar v' || true)"
+diff -ruN -x preset-hp14s.sh src/install-scripts/quickshell.sh /home/hedy/Ubuntu-Hyprland-24.04/install-scripts/quickshell.sh
+--- src/install-scripts/quickshell.sh	2026-11-14 11:44:07.000000000 +0700
++++ /home/hedy/Ubuntu-Hyprland-24.04/install-scripts/quickshell.sh	2026-12-05 15:24:44.762222016 +0700
+@@ -113,10 +113,34 @@
+         echo -e "${ERROR} Could not install the AppImage to $dest. See ${SKY_BLUE}$LOG${RESET}"
+         return 1
+     fi
++    # [patch-hp14s] Pre-extract the AppImage once to /opt/quickshell. The dots
++    # start a new quickshell process for every overview toggle (`qs ipc ...`);
++    # run from the AppImage, each of those mounts the image through FUSE and
++    # decompresses the bundled Qt again, which costs 1-2 s on a 2-core CPU.
++    # The extracted copy starts from the page cache instead.
++    local xtmp
++    xtmp="$(mktemp -d)"
++    if ( cd "$xtmp" && "$dest" --appimage-extract >/dev/null 2>&1 ) \
++        && [ -x "$xtmp/squashfs-root/AppRun" ]; then
++        sudo rm -rf /opt/quickshell
++        sudo mkdir -p /opt
++        sudo mv "$xtmp/squashfs-root" /opt/quickshell
++        sudo chown -R root:root /opt/quickshell
++        sudo chmod -R a+rX,go-w /opt/quickshell
++        printf "%s Extracted quickshell to %s\n" "${OK}" "/opt/quickshell"
++    else
++        echo -e "${WARN} Could not pre-extract the AppImage; the wrapper will run it directly." | tee -a "$LOG"
++    fi
++    rm -rf "$xtmp"
+     # shellcheck disable=SC2016 # $APP/$@ are expanded by the wrapper, not here
+     if ! sudo tee "$wrap" >/dev/null <<WRAP
+ #!/bin/sh
+ # Wrapper for the quickshell AppImage built by install-scripts/quickshell.sh.
++# [patch-hp14s] Prefer the pre-extracted copy (no FUSE mount per call).
++if [ -z "\${QUICKSHELL_APPIMAGE:-}" ] && [ -x /opt/quickshell/AppRun ]; then
++    unset APPDIR
++    exec /opt/quickshell/AppRun "\$@"
++fi
+ APP="\${QUICKSHELL_APPIMAGE:-$dest}"
+ FUSE2="\$(ldconfig -p 2>/dev/null | grep -c 'libfuse\.so\.2' || true)"
+ if [ "\${FUSE2:-0}" -gt 0 ] && [ -e /dev/fuse ]; then
+@@ -129,7 +153,15 @@
+         return 1
+     fi
+     sudo chmod 0755 "$wrap"
+-    printf "%s Installed ${MAGENTA}quickshell${RESET} (AppImage: %s, wrapper: %s)\n" "${OK}" "$dest" "$wrap"
++    # [patch-hp14s] The dots call `qs` everywhere (startup, OverviewToggle.sh,
++    # Hyprview), and copy.sh enables the quickshell integration only when
++    # `command -v qs` succeeds. The `qs` symlink quickshell installs lives
++    # inside the AppImage, so provide it on the host PATH as well.
++    if ! sudo ln -sfn quickshell "$dest_dir/qs"; then
++        echo -e "${ERROR} Could not create $dest_dir/qs. See ${SKY_BLUE}$LOG${RESET}"
++        return 1
++    fi
++    printf "%s Installed ${MAGENTA}quickshell${RESET} (AppImage: %s, wrapper: %s, alias: %s)\n" "${OK}" "$dest" "$wrap" "$dest_dir/qs"
+ }
+ 
+ # ─── Skip when a working AppImage is already there ───────────────────────────
+@@ -137,7 +169,9 @@
+ # AppRun) is still a file, and skipping on it would hide the breakage.
+ if [ -x "$APPIMAGE" ] && APPIMAGE_EXTRACT_AND_RUN=1 "$APPIMAGE" --version >/dev/null 2>&1; then
+     echo -e "${INFO} Quickshell $QUICKSHELL_VERSION AppImage already built at $APPIMAGE. Skipping."
+-    if [ "${QUICKSHELL_INSTALL:-1}" != "0" ] && [ ! -x /usr/local/bin/quickshell ]; then
++    # [patch-hp14s] Also repair a missing `qs` alias or /opt extraction on rerun
++    if [ "${QUICKSHELL_INSTALL:-1}" != "0" ] && { [ ! -x /usr/local/bin/quickshell ] \
++        || [ ! -e /usr/local/bin/qs ] || [ ! -x /opt/quickshell/AppRun ]; }; then
+         install_appimage || exit 1
+     fi
+     exit 0
+diff -ruN -x preset-hp14s.sh src/install-scripts/waybar.sh /home/hedy/Ubuntu-Hyprland-24.04/install-scripts/waybar.sh
+--- src/install-scripts/waybar.sh	2026-11-14 11:44:07.000000000 +0700
++++ /home/hedy/Ubuntu-Hyprland-24.04/install-scripts/waybar.sh	2026-12-05 15:24:13.155595524 +0700
+@@ -101,6 +101,26 @@
+     fi
+ fi
+ 
++# ─── [patch-hp14s] Prefer the stable Waybar release from the Hyprland PPA ───────
++# Waybar 0.16.0 (Nov 2026) already carries the Hyprland Lua IPC dispatch fixes
++# (Waybar PRs #5013 and #5231), and the cppiber/hyprland PPA ships it for noble.
++# Using the packaged release instead of building git master avoids an
++# hour-long compile on a 2-core CPU, keeps waybar in step with the PPA's
++# libfmt/spdlog through normal apt upgrades, and does not depend on master
++# building cleanly on 24.04 that day. Falls through to the source build below
++# when the PPA cannot provide >= 0.16.0.
++_ppa_wb_ver="$(LC_ALL=C apt-cache policy waybar 2>/dev/null | awk '/Candidate:/ {print $2}')"
++if [ -n "$_ppa_wb_ver" ] && [ "$_ppa_wb_ver" != "(none)" ] \
++    && dpkg --compare-versions "$_ppa_wb_ver" ge 0.16.0; then
++    printf "\n%s - Installing ${YELLOW}Waybar %s${RESET} from the Hyprland PPA (stable release, no source build)...\n" "${INFO}" "$_ppa_wb_ver"
++    if sudo apt-get install -y waybar 2>&1 | tee -a "$LOG" \
++        && command -v waybar >/dev/null 2>&1 && waybar_binary_runs "$(command -v waybar)"; then
++        echo -e "${OK} Waybar $(waybar --version 2>&1 | head -n1) is installed from the PPA."
++        exit 0
++    fi
++    echo -e "${WARN} The PPA Waybar did not install or does not run; falling back to the source build." | tee -a "$LOG"
++fi
++
+ # ─── Purge APT-provided waybar package(s) ────────────────────────────────────
+ # Purge rather than rename so that 'apt upgrade' cannot silently restore
+ # /usr/bin/waybar and override the source-built binary.
+diff -ruN -x preset-hp14s.sh src/install.sh /home/hedy/Ubuntu-Hyprland-24.04/install.sh
+--- src/install.sh	2026-11-14 11:44:07.000000000 +0700
++++ /home/hedy/Ubuntu-Hyprland-24.04/install.sh	2026-12-05 15:24:13.596590458 +0700
+@@ -465,7 +465,7 @@
+     "sddm" "Install and configure SDDM login manager?" "$sddm"
+     "sddm_themes" "Install and configure SDDM themes?" "$sddm_themes"
+     "zsh" "Install zsh shell with Oh-My-Zsh?" "$zsh"
+-    "nwg-look" "Install nwg-look for GTK theming? WARNING This Package Takes long time to build!" "OFF"
++    "nwg-look" "Install nwg-look for GTK theming? WARNING This Package Takes long time to build!" "${nwg_look:-OFF}"
+     "pokemon" "Add Pokemon color scripts to your terminal?" "$pokemon"
+     "rog" "Are you installing on Asus ROG laptops?" "$rog"
+     "dots" "Download and install pre-configured KooL Hyprland dotfiles?" "$dots"
